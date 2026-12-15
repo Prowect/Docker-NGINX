@@ -43,7 +43,7 @@ wait_for_healthy() {
 
 image_user=$(docker image inspect "$IMAGE" --format '{{.Config.User}}')
 assert_equal nginx "$image_user" 'image must run as nginx'
-assert_equal 'nginx version: nginx/1.31.9' \
+assert_equal 'nginx version: nginx/1.31.11' \
     "$(docker run --rm --entrypoint nginx "$IMAGE" -v 2>&1)" 'patched NGINX version'
 
 image_size=$(docker image inspect "$IMAGE" --format '{{.Size}}')
@@ -87,6 +87,23 @@ host_port=$(docker port "$CONTAINER" 80/tcp | sed -n '1s/.*://p')
 assert_equal 200 "$(curl -s -o /dev/null -w '%{http_code}' \
     -H 'X-Forwarded-For: 198.51.100.1' "http://127.0.0.1:${host_port}/")" 'normal request'
 assert_equal 200 "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${host_port}/healthz")" 'health endpoint'
+assert_equal 200 "$(curl -s -I -o /dev/null -w '%{http_code}' \
+    -H 'X-Forwarded-For: 198.51.100.10' "http://127.0.0.1:${host_port}/index.html")" 'HEAD request'
+full_body=$(curl -fsS -H 'X-Forwarded-For: 198.51.100.11' "http://127.0.0.1:${host_port}/index.html")
+range_body=$(curl -fsS -H 'X-Forwarded-For: 198.51.100.12' -H 'Range: bytes=0-9' \
+    "http://127.0.0.1:${host_port}/index.html")
+assert_equal "$full_body" "$range_body" 'WAF must serve the complete static response for Range requests'
+
+# Static NGINX rejects POST with 405 after the WAF accepts a valid body.
+assert_equal 405 "$(curl -s -o /dev/null -w '%{http_code}' \
+    -H 'X-Forwarded-For: 198.51.100.13' -H 'Content-Type: application/json' \
+    --data '{"message":"hello"}' "http://127.0.0.1:${host_port}/index.html")" 'valid JSON body'
+assert_equal 405 "$(curl -s -o /dev/null -w '%{http_code}' \
+    -H 'X-Forwarded-For: 198.51.100.14' -H 'Content-Type: application/xml' \
+    --data '<message>hello</message>' "http://127.0.0.1:${host_port}/index.html")" 'valid XML body'
+assert_equal 405 "$(curl -s -o /dev/null -w '%{http_code}' \
+    -H 'X-Forwarded-For: 198.51.100.15' -F 'message=hello' \
+    "http://127.0.0.1:${host_port}/index.html")" 'valid multipart body'
 assert_equal 403 "$(curl -s -o /dev/null -w '%{http_code}' \
     -H 'X-Forwarded-For: 198.51.100.2' \
     "http://127.0.0.1:${host_port}/${XSS_QUERY}")" 'XSS request must be blocked'
@@ -175,6 +192,11 @@ wait_for_healthy "$LEGACY_CONTAINER"
 legacy_port=$(docker port "$LEGACY_CONTAINER" 80/tcp | sed -n '1s/.*://p')
 assert_equal 204 "$(curl -s -o /dev/null -w '%{http_code}' \
     -H 'Host: legacy.test' "http://127.0.0.1:${legacy_port}/legacy")" 'mounted legacy config on port 80'
+assert_equal 'upstream ok' "$(curl -fsS -H 'Host: legacy.test' \
+    "http://127.0.0.1:${legacy_port}/proxy/")" 'mounted reverse proxy with WAF'
+assert_equal 200 "$(curl -s -o /dev/null -w '%{http_code}' \
+    -H 'Host: legacy.test' -H 'Content-Type: application/json' \
+    --data '{"message":"hello"}' "http://127.0.0.1:${legacy_port}/proxy/")" 'JSON POST through reverse proxy with WAF'
 
 for engine in DetectionOnly Off; do
     docker run -d \

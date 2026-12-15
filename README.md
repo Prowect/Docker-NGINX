@@ -4,12 +4,28 @@ Production-hardened, Alpine-based NGINX image with ModSecurity v3 and the OWASP 
 
 ## Included versions
 
-- NGINX 1.31.9 on Alpine 3.24 (slim)
-- ModSecurity 3.0.17
-- ModSecurity-nginx 1.0.4
+- NGINX 1.31.11 on Alpine 3.24 (slim)
+- ModSecurity 3.0.18
+- ModSecurity-nginx 1.0.5
 - OWASP CRS 4.30.0
 
 All source archives are verified with SHA-256 during the build. The NGINX base image is pinned to an immutable multi-architecture digest. The module build checks that the downloaded NGINX source version matches the installed NGINX binary.
+
+Both build stages upgrade Alpine packages within the existing 3.24 repositories. CI rebuilds without layer cache so newly available package fixes are included.
+
+### Security-update compatibility notes
+
+Ports, UID/GID, environment variables, mount paths and entrypoint commands remain unchanged. OWASP CRS stays on 4.30.0 because [CRS 4.31.0](https://github.com/coreruleset/coreruleset/releases/tag/v4.31.0) changes the format of custom `tx.allowed_methods` and `tx.allowed_http_versions` lists.
+
+The [ModSecurity 3.0.18](https://github.com/owasp-modsecurity/ModSecurity/releases/tag/v3.0.18) and [connector 1.0.5](https://github.com/owasp-modsecurity/ModSecurity-nginx/releases/tag/v1.0.5) security fixes intentionally tighten some behaviour:
+
+- With the NGINX `modsecurity on` directive, static Range requests receive the complete response. Custom upstream configurations must also clear `Range` and `If-Range` (for example with `proxy_set_header Range "";` and `proxy_set_header If-Range "";`). Review download/video workloads that depend on partial responses.
+- Requests may be inspected again after an internal redirect to a location with different rules. Review custom exclusions and persistent counters; regex exclusions now apply only to the named collection.
+- Phase 2 and phase 4 rules also run when body inspection is disabled. Malformed multipart bodies are rejected more strictly. The image's explicit request-body limits remain in effect.
+- Compressed upstream response bodies are not inspected. To inspect upstream responses, request uncompressed content (for example with `proxy_set_header Accept-Encoding "";`).
+- HTTP 103 Early Hints are dropped by default; custom configurations can opt in with `modsecurity_early_hints pass;`.
+
+Validate custom proxy, download and WAF configurations in staging before rollout.
 
 ## Quick start
 
@@ -157,19 +173,24 @@ The integration test covers:
 - Non-root and image-size guardrails
 - Read-only runtime with all capabilities dropped
 - Healthcheck and normal HTTP traffic
+- HEAD and complete static responses for Range requests
+- Valid JSON, XML and multipart request bodies reaching the static handler
 - CRS blocking of XSS and SQL-injection payloads
 - The same XSS payload passes in `DetectionOnly` and `Off` modes
 - NGINX and ModSecurity request-body limits
 - Per-client rate limiting with HTTP 429
 - Trusted proxy address handling
 - Mounted legacy `conf.d` configuration on port 80
+- Mounted reverse proxy with WAF accepting normal GET and JSON POST requests
 - Age- and size-based audit cleanup with storage-root preservation
 - Graceful shutdown with exit code 0
 - Rejection of invalid runtime configuration
 
 ## Release supply chain
 
-Pull requests and `main` builds only build, test and scan. Only version tags publish images. Published multi-architecture images include SBOM and provenance attestations and are signed keylessly with Cosign. CI explicitly pins Trivy 0.76.1 and Cosign 3.1.4; the vulnerability gate rejects fixable HIGH and CRITICAL findings.
+Pull requests, `main`, daily scheduled runs (04:17 UTC) and manual runs build, test and scan both AMD64 and ARM64 images. Only version-tag pushes publish images. Published multi-architecture images include SBOM and provenance attestations and are signed keylessly with Cosign. CI explicitly pins Trivy 0.77.0 and Cosign 3.1.4.
+
+Like the Laravel and Nuxt images, HIGH and CRITICAL findings are informational and do not block publication, including findings without an available fix. Scanner errors and failed integration tests still fail CI. JSON reports are retained for 30 days as `trivy-reports-amd64` and `trivy-reports-arm64` artifacts, with counts in each job summary and workflow warnings when findings are present. No vulnerability ignore list is applied.
 
 Verify a released digest:
 

@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   pull_request:
     branches: ["main"]
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,9 +22,13 @@ env:
 
 jobs:
   test:
-    name: Build, test and scan
+    name: Build, test and scan (${{ matrix.arch }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,37 +36,74 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
       - name: Build test image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
           pull: true
+          no-cache: true
+          platforms: linux/${{ matrix.arch }}
           push: false
           tags: docker-nginx:test
           build-args: |
             IMAGE_VERSION=${{ github.ref_name }}
             VCS_REF=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=max,scope=nginx-${{ matrix.arch }}
 
       - name: Run integration tests
+        env:
+          DOCKER_DEFAULT_PLATFORM: linux/${{ matrix.arch }}
         run: ./run-tests.sh docker-nginx:test
 
       - name: Scan image for known vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          version: v0.76.1
+          version: v0.77.0
           image-ref: docker-nginx:test
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
+          format: json
+          output: trivy-${{ matrix.arch }}.json
+          exit-code: "0"
+          ignore-unfixed: false
           vuln-type: os,library
+          scanners: vuln
           severity: HIGH,CRITICAL
+
+      - name: Save vulnerability report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-reports-${{ matrix.arch }}
+          path: trivy-${{ matrix.arch }}.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Summarize vulnerabilities (informational)
+        env:
+          ARCHITECTURE: ${{ matrix.arch }}
+        run: |
+          report="trivy-${ARCHITECTURE}.json"
+          high=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' "$report")
+          critical=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' "$report")
+          {
+            echo '## Trivy vulnerability report'
+            echo
+            echo 'Findings are informational and do not block publication.'
+            echo
+            echo '| Architecture | HIGH | CRITICAL |'
+            echo '| --- | ---: | ---: |'
+            printf '| %s | %s | %s |\n' "$ARCHITECTURE" "$high" "$critical"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if (( high + critical > 0 )); then
+            echo "::warning title=Trivy ${ARCHITECTURE}::${high} HIGH and ${critical} CRITICAL findings. See the job summary and trivy-reports-${ARCHITECTURE} artifact."
+          fi
 
   publish:
     name: Publish signed multi-arch image
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -122,7 +166,9 @@ jobs:
             VCS_REF=${{ github.sha }}
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
+          cache-from: |
+            type=gha,scope=nginx-amd64
+            type=gha,scope=nginx-arm64
           cache-to: type=gha,mode=max
 
       - name: Install Cosign
